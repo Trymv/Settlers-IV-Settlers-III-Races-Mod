@@ -73,6 +73,7 @@ constexpr uintptr_t kZoomAddress = 0xD69274;
 constexpr uintptr_t kMapSizeAddress = 0x1054138;
 constexpr uintptr_t kObjectMapAddress = 0x11630DC;
 constexpr int kTestMapSize = 64;
+constexpr uintptr_t kTowerRoleVtableAddress = 0xC58F8C;
 constexpr int kTestTile = 30;
 constexpr uint16_t kBackBuildingNumber = 11;
 constexpr uint16_t kFrontBuildingNumber = 12;
@@ -513,17 +514,121 @@ void testWorkersOfOldBuildings() {
     check(roman.getObject(kRomanDoorTile) == kWorkerNumber, "player 1 worker stays");
 }
 
+constexpr uint16_t kClosedDoorNumber = 23;
+constexpr int32_t kTowerTile = (20 << 16) + 20;
+constexpr int32_t kRomanSmallTowerDoor = kTowerTile + (2 << 16);
+constexpr int32_t kEgyptianSmallTowerDoor = kTowerTile + (3 << 16) + 3;
+constexpr uint32_t kClosedDoorFlags = 0x0201000D;
+
+// A finished small tower with the closed door that the game itself puts on the map.
+struct TowerWithDoor {
+    std::vector<uint16_t> objectMap = std::vector<uint16_t>(kTestMapSize * kTestMapSize);
+    void* roleVtable[6] = {};
+    uint8_t record[0x32C] = {};
+    uint8_t role[0x200] = {};
+    FakeBuilding building;
+    FakeBuilding closedDoor;
+    void* originalPictureFunction = nullptr;
+
+    TowerWithDoor(int playerNumber, int32_t doorPosition)
+        : building(playerNumber, kSmallTowerJob, role), closedDoor(playerNumber, 0x45, nullptr) {
+        writeAt(gameImage, kMapSizeAddress, kTestMapSize);
+        writeAt(gameImage, kObjectMapAddress, objectMap.data());
+        writeAt(gameImage, kObjectTableAddress + kClosedDoorNumber * 4, closedDoor.bytes);
+        writeAt(gameImage, 0x11B45B8 + kClosedDoorNumber * 4, int32_t{-1});
+        record[0x29] = 2;
+        writeAt(role, 0, gameImage + kTowerRoleVtableAddress);
+        writeAt(role, 0x178, &record[0]);
+        writeAt(role, 0x182, kClosedDoorNumber);
+        writeAt(building.bytes, 0x18, kTowerTile);
+        writeAt(building.bytes, 0x44, doorPosition);
+        writeAt(closedDoor.bytes, 0x08, kClosedDoorNumber);
+        closedDoor.bytes[0x0A] = 1;
+        writeAt(closedDoor.bytes, 0x14, kClosedDoorFlags);
+        writeAt(closedDoor.bytes, 0x18, doorPosition);
+        writeAt(closedDoor.bytes, 0x1C, 0xFFFF);
+        getObject(doorPosition) = kClosedDoorNumber;
+        reinterpret_cast<void(__fastcall*)(void*, int32_t)>(gameImage + 0x1BB330)(closedDoor.bytes, doorPosition);
+        replacePictureFunction(&fillPictureThroughGame);
+    }
+
+    ~TowerWithDoor() {
+        const auto position = readAt<int32_t>(closedDoor.bytes, 0x18);
+        reinterpret_cast<void(__fastcall*)(void*, int32_t)>(gameImage + 0x1BB440)(closedDoor.bytes, position);
+        writeAt(gameImage, kObjectTableAddress + kClosedDoorNumber * 4, static_cast<void*>(nullptr));
+        replacePictureFunction(originalPictureFunction);
+    }
+
+    void replacePictureFunction(void* function) {
+        auto entry = reinterpret_cast<void**>(gameImage + kTowerRoleVtableAddress) + 5;
+        originalPictureFunction = *entry;
+        DWORD protection = 0;
+        VirtualProtect(entry, sizeof(*entry), PAGE_READWRITE, &protection);
+        *entry = function;
+        VirtualProtect(entry, sizeof(*entry), protection, &protection);
+    }
+
+    uint16_t& getObject(int32_t tile) { return objectMap[(tile >> 16) * kTestMapSize + (tile & 0xFFFF)]; }
+
+    void draw() {
+        requestedImageFlags = kFinishedFlags;
+        using GetGfxInfos = GameObjectPicture*(__fastcall*)(void*, void*);
+        reinterpret_cast<GetGfxInfos>((*reinterpret_cast<void***>(building.bytes))[kGetGfxInfosVtableIndex])(&building,
+                                                                                                             nullptr);
+    }
+
+    bool isClosedAt(int32_t tile) {
+        return readAt<int32_t>(building.bytes, 0x44) == tile && readAt<int32_t>(closedDoor.bytes, 0x18) == tile &&
+               getObject(tile) == kClosedDoorNumber && countDoorsOnMap() == 1 &&
+               readAt<int32_t>(gameImage, 0x11B45B8 + kClosedDoorNumber * 4) == tile;
+    }
+
+    size_t countDoorsOnMap() const { return std::count(objectMap.begin(), objectMap.end(), kClosedDoorNumber); }
+};
+
+void testTowerDoors() {
+    const int32_t smallTowerDoor = storeDoorThroughGame(2, kSmallTowerJob).doorPosition;
+    check(smallTowerDoor == kBuildingPosition + (3 << 16) + 3, "new player 2 small tower gets the Egyptian door");
+    check(storeDoorThroughGame(1, kSmallTowerJob).doorPosition == kRomanMillDoorPosition, "player 1 small tower keeps its door");
+    {
+        TowerWithDoor tower(2, kRomanSmallTowerDoor);
+        tower.getObject(kEgyptianSmallTowerDoor) = kCarrierNumber;
+        tower.draw();
+        check(tower.getObject(kRomanSmallTowerDoor) == kClosedDoorNumber && tower.getObject(kEgyptianSmallTowerDoor) == kCarrierNumber,
+              "closed door waits while someone stands on its new tile");
+        tower.getObject(kEgyptianSmallTowerDoor) = 0;
+        tower.draw();
+        check(tower.isClosedAt(kEgyptianSmallTowerDoor), "closed door of an old tower moves to the Egyptian door");
+        tower.draw();
+        check(tower.isClosedAt(kEgyptianSmallTowerDoor), "closed door stays there");
+    }
+    {
+        TowerWithDoor conquered(1, kEgyptianSmallTowerDoor);
+        conquered.draw();
+        check(conquered.isClosedAt(kRomanSmallTowerDoor), "tower conquered by a Roman gets the Roman door back");
+    }
+    {
+        TowerWithDoor broken(2, kRomanSmallTowerDoor);
+        writeAt(broken.role, 0x182, uint16_t{0});
+        broken.draw();
+        check(readAt<int32_t>(broken.building.bytes, 0x44) == kEgyptianSmallTowerDoor &&
+                  broken.getObject(kRomanSmallTowerDoor) == kClosedDoorNumber,
+              "tower with a broken door gets the Egyptian place without moving others");
+    }
+}
+
 void testDoors() {
     const auto egyptian = storeDoorThroughGame(2, kMillJob);
     check(egyptian.doorPosition == kEgyptianMillDoorPosition, "player 2 mill gets the Egyptian door");
     check(egyptian.nextFieldX == kOtherDoorBits && egyptian.nextFieldY == kOtherDoorBits + 1,
           "constructor continues with the right values");
     check(storeDoorThroughGame(1, kMillJob).doorPosition == kRomanMillDoorPosition, "player 1 mill keeps its door");
-    check(storeDoorThroughGame(2, kBigTowerJob).doorPosition == kRomanMillDoorPosition,
-          "player 2 tower keeps the original door");
+    check(storeDoorThroughGame(2, kBigTowerJob).doorPosition == kBuildingPosition + (2 << 16) - 1,
+          "new player 2 big tower gets the Egyptian door");
+    check(storeDoorThroughGame(2, kCastleJob).doorPosition == kRomanMillDoorPosition, "player 2 castle keeps the original door");
     check(getDoorAfterDrawing(2, kMillJob) == kEgyptianMillDoorPosition, "player 2 mill from an old save gets its door");
     check(getDoorAfterDrawing(1, kMillJob) == kRomanMillDoorPosition, "player 1 mill from an old save keeps its door");
-    check(getDoorAfterDrawing(2, kBigTowerJob) == kRomanMillDoorPosition, "tower from an old save keeps its door");
+    check(getDoorAfterDrawing(1, kBigTowerJob) == kRomanMillDoorPosition, "player 1 tower from an old save keeps its door");
 }
 
 RacePack loadRacePack(const std::string& directory) {
@@ -2394,7 +2499,6 @@ constexpr uintptr_t kManTowersEntryAddress = 0xC2B2E8;
 constexpr uintptr_t kManTowersAddress = 0x32930;
 constexpr uintptr_t kSendOrderAddress = 0x1A7990;
 constexpr uintptr_t kTryBuildingSiteAddress = 0x13E4E0;
-constexpr uintptr_t kTowerRoleVtableAddress = 0xC58F8C;
 constexpr uintptr_t kSiteRoleVtableAddress = 0xC591BC;
 constexpr size_t kObjectTableSize = 0x10000 * sizeof(void*);
 constexpr int kBuildOrder = 0x13A1;
@@ -2582,6 +2686,7 @@ int main(int argumentCount, char** arguments) {
     testAnimations(pack);
     testFlagOfProductionBuilding(pack);
     testDoors();
+    testTowerDoors();
     testWorkersOfOldBuildings();
     InterfaceFiles romanInterface(std::string(arguments[2]) + "\\" + std::to_string(kRomanInterfaceFile));
     testInterfacePictures(manager, romanInterface, pack);

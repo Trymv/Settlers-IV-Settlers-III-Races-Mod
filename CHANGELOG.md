@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Attackers fight at the door that is drawn on the Egyptian towers, also at towers in saved games.
+
 ## 0.9.0
 
 First public version.

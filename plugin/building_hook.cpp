@@ -10,6 +10,7 @@ constexpr uintptr_t kBuildingVtableAddress = 0xC585E4;
 constexpr int kGetGfxInfosVtableIndex = 5;
 constexpr uintptr_t kObjectTableAddress = 0xE9BC38;
 constexpr uintptr_t kHouseWorkerVtableAddress = 0xC5B8B0;
+constexpr uintptr_t kMilitaryRoleVtableAddress = 0xC58F8C;
 constexpr uintptr_t kMapSizeAddress = 0x1054138;
 constexpr uintptr_t kObjectMapAddress = 0x11630DC;
 
@@ -25,6 +26,17 @@ constexpr size_t kDoorPositionOffset = 0x44;
 constexpr size_t kBuildingRoleOffset = 0x50;
 constexpr size_t kRoleWorkerOffset = 0x08;
 constexpr int kPositionYShift = 16;
+
+// A tower's or castle's role knows its building record and the closed door: an unseen settler that attackers fight.
+constexpr size_t kMilitaryRecordOffset = 0x178;
+constexpr size_t kMilitaryDoorNumberOffset = 0x182;
+constexpr size_t kRecordDoorXOffset = 0x28;
+constexpr size_t kRecordDoorYOffset = 0x29;
+
+// The game finds objects near a place through lists, one for each area of the map.
+constexpr uintptr_t kAddToAreaAddress = 0x1BB330;
+constexpr uint8_t kAddToAreaCode[] = {0x56, 0x8B, 0xF1, 0x57, 0x8B, 0xFA, 0xF6, 0x46, 0x0A, 0xDF};
+constexpr uintptr_t kRemoveFromAreaAddress = 0x1BB440;
 
 // "push esi; mov esi,ecx; jne +9" follows the first compare, whose address operand is relocated.
 constexpr size_t kSignatureOffset = 7;
@@ -84,6 +96,7 @@ struct TaskList {
 };
 
 using GetGfxInfosFunction = GameObjectPicture*(__fastcall*)(GameBuilding*, void*);
+using AreaFunction = void(__fastcall*)(void* object, int32_t position);
 using StartEffectFunction = void(__fastcall*)(void* role, void*, int effect);
 
 uint8_t* imageBase = nullptr;
@@ -140,13 +153,66 @@ void moveWorkerToDoor(const void* building) {
     }
 }
 
+void writeDoor(GameBuilding* building, const PicturePosition& doorTile) {
+    const auto position = readField<int32_t>(building, kPositionOffset);
+    writeField(building, kDoorPositionOffset, position + doorTile.y * (1 << kPositionYShift) + doorTile.x);
+}
+
 bool moveDoor(GameBuilding* building, const BuildingKind& kind) {
     const PicturePosition* doorTile = callbacks.findDoor(kind);
     if (doorTile != nullptr) {
-        const auto position = readField<int32_t>(building, kPositionOffset);
-        writeField(building, kDoorPositionOffset, position + doorTile->y * (1 << kPositionYShift) + doorTile->x);
+        writeDoor(building, *doorTile);
     }
     return doorTile != nullptr;
+}
+
+const void* findMilitaryRole(const void* building) {
+    const auto role = readField<const void*>(building, kBuildingRoleOffset);
+    const bool isMilitary =
+        role != nullptr && readField<const uint8_t*>(role, 0) == imageBase + kMilitaryRoleVtableAddress;
+    return isMilitary ? role : nullptr;
+}
+
+// A conquered building looks like those of its new owner, who may have no door of his own for it.
+void restoreMilitaryDoor(GameBuilding* building, const void* role) {
+    const auto record = readField<const void*>(role, kMilitaryRecordOffset);
+    if (record != nullptr) {
+        writeDoor(building, {readField<int8_t>(record, kRecordDoorXOffset), readField<int8_t>(record, kRecordDoorYOffset)});
+    }
+}
+
+// A tile that is in use is tried again later.
+void moveClosedDoor(const void* building, const void* role) {
+    const auto doorNumber = readField<uint16_t>(role, kMilitaryDoorNumberOffset);
+    void* closedDoor = doorNumber == 0 ? nullptr : findObject(doorNumber, kSettlerObjectType);
+    if (closedDoor == nullptr) {
+        return;
+    }
+    const auto oldPosition = readField<int32_t>(closedDoor, kPositionOffset);
+    const auto newPosition = readField<int32_t>(building, kDoorPositionOffset);
+    uint16_t* oldTile = findObjectOnTile(oldPosition);
+    uint16_t* newTile = findObjectOnTile(newPosition);
+    if (oldPosition != newPosition && oldTile != nullptr && *oldTile == doorNumber && newTile != nullptr && *newTile == 0) {
+        reinterpret_cast<AreaFunction>(imageBase + kRemoveFromAreaAddress)(closedDoor, oldPosition);
+        *oldTile = 0;
+        *newTile = doorNumber;
+        writeField(closedDoor, kPositionOffset, newPosition);
+        reinterpret_cast<AreaFunction>(imageBase + kAddToAreaAddress)(closedDoor, newPosition);
+    }
+}
+
+// Saved games keep the door a building was placed with, which may come from an older race pack.
+void updateDoor(GameBuilding* building) {
+    const bool hasCustomDoor = moveDoor(building, getBuildingKind(building));
+    const void* militaryRole = findMilitaryRole(building);
+    if (militaryRole != nullptr) {
+        if (!hasCustomDoor) {
+            restoreMilitaryDoor(building, militaryRole);
+        }
+        moveClosedDoor(building, militaryRole);
+    } else if (hasCustomDoor) {
+        moveWorkerToDoor(building);
+    }
 }
 
 void __cdecl moveDoorOfNewBuilding(GameBuilding* building, int job) {
@@ -159,10 +225,7 @@ void __cdecl moveDoorOfNewBuilding(GameBuilding* building, int job) {
 GameObjectPicture* __fastcall getGfxInfosWithCustomRace(GameBuilding* building, void* unusedEdx) {
     callbacks.beforePicture(getBuildingKind(building));
     GameObjectPicture* picture = originalGetGfxInfos(building, unusedEdx);
-    // Saved games keep the door a building was placed with, which may come from an older race pack.
-    if (moveDoor(building, getBuildingKind(building))) {
-        moveWorkerToDoor(building);
-    }
+    updateDoor(building);
     callbacks.onPicture(getBuildingKind(building).playerNumber, readField<uint16_t>(building, kObjectNumberOffset),
                         *picture);
     return picture;
@@ -297,6 +360,8 @@ bool isBuildingCodeSupported(uint8_t* gameImageBase) {
     return hasBytes(getGfxInfos + kSignatureOffset, kSignature, sizeof(kSignature)) &&
            isReadable(vtableEntry, sizeof(*vtableEntry)) && *vtableEntry == getGfxInfos &&
            hasBytes(gameImageBase + kStoreDoorAddress, kStoreDoorCode, sizeof(kStoreDoorCode)) &&
+           hasBytes(gameImageBase + kAddToAreaAddress, kAddToAreaCode, sizeof(kAddToAreaCode)) &&
+           hasBytes(gameImageBase + kRemoveFromAreaAddress, kAddToAreaCode, sizeof(kAddToAreaCode)) &&
            hasBytes(gameImageBase + kStartStepAddress, kStartStepCode, sizeof(kStartStepCode)) &&
            isCallTo(gameImageBase + kStartEffectCallAddress, gameImageBase + kStartEffectAddress);
 }
