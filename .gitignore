@@ -1,0 +1,10 @@
+/build/
+/dist/
+/CustomRaces.asi
+__pycache__/
+*.pyc
+*.s4race
+*.asi
+*.png
+*.sav
+*.log
